@@ -1,0 +1,23 @@
+# editors / OS
+.vscode
+.idea
+.DS_Store
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# virtual envs
+mat/
+venv/
+.venv/
+
+# training artifacts
+runs/
+runs2/
+*.mp4
+
+# files 
+old_mappo.py
