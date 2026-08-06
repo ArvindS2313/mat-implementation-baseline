@@ -176,6 +176,7 @@ class Decoder(nn.Module):
                 CrossAttentionBlock(n_embd, n_head)
             ) for _ in range(n_layer)
         ])
+        self.ln_f = nn.LayerNorm(n_embd)
         self.head = nn.Linear(n_embd, self.act_dim)
 
         # we pass std as learnable parameter rather than a network output
@@ -184,5 +185,6 @@ class Decoder(nn.Module):
     def forward(self, x: torch.Tensor, context: torch.Tensor):
         x = self.act_encoder(x) # (B, T, n_embd)
         x = self.blocks(x, context) # (B, T, n_embd)
+        x = self.ln_f(x) # (B, T, n_embd)
         logits = self.head(x) # (B, T, act_dim)
         return logits
