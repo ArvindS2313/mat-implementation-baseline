@@ -1,9 +1,7 @@
 from typing import cast 
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as f
-from torch.distributions import Independent, Normal
 
 
 # ---------- Transformer Helper Classes ----------
@@ -16,6 +14,7 @@ class SelfAttention(nn.Module):
         self.n_head = n_head
         self.head_size = n_embd // n_head
 
+        # if decoder, mask future weights
         self.mask = mask
         if self.mask:
             self.register_buffer(
@@ -23,6 +22,7 @@ class SelfAttention(nn.Module):
                 torch.tril(torch.ones((n_agents, n_agents), dtype=torch.bool)),
             )
 
+        # define key, query, value
         self.key = nn.Linear(n_embd, n_embd)
         self.query = nn.Linear(n_embd, n_embd)
         self.value = nn.Linear(n_embd, n_embd)
@@ -30,7 +30,6 @@ class SelfAttention(nn.Module):
 
     def forward(self, x: torch.Tensor):
         B, T, C = x.shape
-        assert T == self.n_agents, f"Expected T={self.n_agents}, got {T}"
         assert C == self.n_embd, f"Expected C={self.n_embd}, got {C}"
 
         k = self.key(x).view(B, T, self.n_head, self.head_size).transpose(1, 2) # (B, n_head, T, head_size)
@@ -39,7 +38,7 @@ class SelfAttention(nn.Module):
         affin = torch.matmul(q, k.transpose(-2, -1)) * (self.head_size ** -0.5) # (B, n_head, T, T)
         if self.mask:
             mask_tensor = cast(torch.Tensor, self.mask_tensor)
-            affin = affin.masked_fill(~mask_tensor[None, None, :, :], float("-inf"))
+            affin = affin.masked_fill(~mask_tensor[None, None, :T, :T], float("-inf"))
             affin = f.softmax(affin, dim=-1)
 
         v = self.value(x).view(B, T, self.n_head, self.head_size).transpose(1, 2) # (B, n_head, T, head_size)
@@ -90,7 +89,7 @@ class FeedForward(nn.Module):
         return self.net(x)
 
 
-class Block(nn.Module):
+class SelfAttentionBlock(nn.Module):
     '''
     Transformer block consisting of a self-attention layer followed 
     by a feedforward layer, with residual connections and layer normalization
@@ -103,15 +102,34 @@ class Block(nn.Module):
         self.ffwd = FeedForward(n_embd)
 
     def forward(self, x: torch.Tensor):
-        x = x + self.attn(self.ln1(x))
+        x = x + self.attn(self.ln1(x))  # resid. connection
         x = x + self.ffwd(self.ln2(x))
         return x
 
 
+class CrossAttentionBlock(nn.Module):
+    '''
+    Transformer block consisting of a cross-attention layer followed 
+    by a feedforward layer, with residual connections and layer normalization
+    '''
+    def __init__(self, n_embd: int, n_head: int):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(n_embd)
+        self.ln2 = nn.LayerNorm(n_embd)
+        self.attn = CrossAttention(n_embd, n_head)
+        self.ffwd = FeedForward(n_embd)
+
+    def forward(self, x: torch.Tensor, context: torch.Tensor):
+        x = x + self.attn(self.ln1(x), context)
+        x = x + self.ffwd(self.ln2(x))
+        return x
+
+
+# --------- Transformer Encoder ----------
 class Encoder(nn.Module):
     def __init__(self, n_agents: int, n_embd: int, n_head: int, n_layer: int, obs_dims: list):
         super().__init__()
-        self.obs_dims = obs_dims
+        self.obs_dims = obs_dims # observation dimensions for each agent
         self.obs_encoders = nn.ModuleList([
             nn.Sequential(
                 nn.Linear(obs_dims[i], n_embd),
@@ -120,7 +138,7 @@ class Encoder(nn.Module):
             ) for i in range(len(obs_dims))
         ])
         self.blocks = nn.Sequential(
-            *[Block(n_agents, n_embd, n_head, mask=False) for _ in range(n_layer)]
+            *[SelfAttentionBlock(n_agents, n_embd, n_head, mask=False) for _ in range(n_layer)]
         )
         self.ln_f = nn.LayerNorm(n_embd)
 
@@ -141,3 +159,30 @@ class Encoder(nn.Module):
 
         values = self.head(x) # (B, T, 1)
         return x, values.squeeze(-1) # (B, T, n_embd), (B, T)
+
+
+class Decoder(nn.Module):
+    def __init__(self, act_dim: int, n_agents: int, n_embd: int, n_head: int, n_layer: int):
+        super().__init__()
+        self.act_dim = act_dim
+        # we use act_dim + 1 to represent position for start token
+        self.act_encoder = nn.Sequential(
+            nn.Linear(self.act_dim + 1, n_embd),
+            nn.GELU()
+        )
+        self.blocks = nn.Sequential(*[
+            nn.Sequential(
+                SelfAttentionBlock(n_agents, n_embd, n_head, mask=True),
+                CrossAttentionBlock(n_embd, n_head)
+            ) for _ in range(n_layer)
+        ])
+        self.head = nn.Linear(n_embd, self.act_dim)
+
+        # we pass std as learnable parameter rather than a network output
+        self.log_std = nn.Parameter(torch.zeros(self.act_dim))
+
+    def forward(self, x: torch.Tensor, context: torch.Tensor):
+        x = self.act_encoder(x) # (B, T, n_embd)
+        x = self.blocks(x, context) # (B, T, n_embd)
+        logits = self.head(x) # (B, T, act_dim)
+        return logits
