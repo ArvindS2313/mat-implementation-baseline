@@ -5,7 +5,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from common.env import MaMuJoCoEnv
-from common.buffer import RolloutBuffer
+from common.buffer import MAPPORolloutBuffer
 from common.utils import seed_everything
 from models.mappo import MAPPO
 from algos.mappo import MAPPOTrainer
@@ -44,7 +44,7 @@ if __name__ == "__main__":
     optimizer = torch.optim.Adam(mappo.parameters(), lr=args.lr, eps=1e-5)
 
     # rollout buffer
-    rollout = RolloutBuffer(args.num_steps, num_agents, mappo.max_obs_dim,
+    rollout = MAPPORolloutBuffer(args.num_steps, num_agents, mappo.max_obs_dim,
                             full_obs_dim, action_dims[0], device)
 
     # ------------- Training -------------

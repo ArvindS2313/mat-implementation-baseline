@@ -15,6 +15,7 @@ class RolloutBuffer:
         self.device = device
 
         shape = (num_steps, num_agents)
+        self.shape = shape
 
         # action + policy buffers
         self.actions = torch.zeros((*shape, action_dim), device=device)
@@ -77,28 +78,6 @@ class RolloutBuffer:
         self.returns.zero_()
         self.next_values.zero_()
         self.step = 0
-
-    def compute_gae(self, gamma: float, gae_lambda: float):
-        gae = 0
-        for t in reversed(range(self.num_steps)):
-            if self.terminations[t].bool().all():
-                # if episode is terminated, no bootstrapping
-                next_value = 0
-            elif self.truncations[t].bool().all() or t == self.num_steps - 1:
-                # if episode is truncated, use the bootstrapped value
-                next_value = self.next_values[t]
-            else:
-                next_value = self.values[t + 1]
-
-            pred_value = self.rewards[t] + gamma * next_value
-            delta = pred_value - self.values[t]
-
-            episode_done = self.dones[t].bool().all().int()
-            gae = delta + gamma * gae_lambda * (1 - episode_done) * gae
-            self.advantages[t] = gae
-
-        self.returns = self.advantages + self.values
-
 
 class MAPPORolloutBuffer(RolloutBuffer):
     '''
@@ -190,8 +169,20 @@ class MATRolloutBuffer(RolloutBuffer):
             self.obs[i][self.step] = obs[i][0]
         super().insert(actions, logprobs, rewards, terminations, truncations, values)
 
+    def get_batches(self, batch_size: int):
+        obs = [o.reshape(-1, o.shape[-1]) for o in self.obs]
+        actions = self.actions.reshape(-1, self.actions.shape[-1])
+        logprobs = self.logprobs.reshape(-1)
+        advantages = self.advantages.reshape(-1)
+        returns = self.returns.mean(dim=-1)
+
+        idx = torch.randperm(actions.shape[0], device=self.device)
+        for start in range(0, actions.shape[0], batch_size):
+            batch_idx = idx[start:start + batch_size]
+            obs_idx = [o[batch_idx] for o in obs]
+            yield obs_idx, actions[batch_idx], logprobs[batch_idx], advantages[batch_idx], returns[batch_idx]
+
     def reset(self):
         for obs_i in self.obs:
             obs_i.zero_()
         super().reset()
-        
