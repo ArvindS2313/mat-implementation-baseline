@@ -9,8 +9,7 @@ def compute_gae(
     dones: torch.Tensor,
     gamma: float,
     gae_lambda: float,
-) -> tuple[torch.Tensor, torch.Tensor]:
-
+):
     num_steps = rewards.shape[0]
     advantages = torch.zeros_like(rewards)
 

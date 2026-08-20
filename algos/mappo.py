@@ -5,8 +5,9 @@ from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 import numpy as np
 
-from common.buffer import RolloutBuffer
+from common.buffer import MAPPORolloutBuffer
 from common.env import MaMuJoCoEnv
+from common.gae import compute_gae
 from models.mappo import MAPPO
 
 
@@ -18,7 +19,7 @@ class MAPPOTrainer:
     def __init__(
         self,
         mappo: MAPPO,
-        rollout: RolloutBuffer,
+        buffer: MAPPORolloutBuffer,
         env: MaMuJoCoEnv,
         optimizer: torch.optim.Optimizer,
         writer: SummaryWriter,
@@ -26,7 +27,7 @@ class MAPPOTrainer:
         device: torch.device,
     ):
         self.mappo = mappo
-        self.rollout = rollout
+        self.buffer = buffer
         self.env = env
         self.optimizer = optimizer
         self.writer = writer
@@ -67,7 +68,7 @@ class MAPPOTrainer:
             truncations = truncations.to(device=self.device, dtype=torch.float32)
 
             # update rollout buffer
-            self.rollout.insert(obs_t, joint_obs_t, actions, logprobs, rewards, terminations, truncations, values)
+            self.buffer.insert(actions, logprobs, rewards, terminations, truncations, values, obs_t, joint_obs_t)
             episode_done = bool(torch.logical_or(terminations.bool(), truncations.bool()).all())
 
             # if a truncation or last step, store the would-be next value to be used in GAE
@@ -76,11 +77,11 @@ class MAPPOTrainer:
                     boundary_joint_obs_t = self.env.state().to(device=self.device, dtype=torch.float32)
                     boundary_joint_obs_t = self.mappo.build_joint_obs(boundary_joint_obs_t, update=True)
                     bootstrap_value = self.mappo.get_value(boundary_joint_obs_t.unsqueeze(0)).squeeze()
-                self.rollout.set_bootstrap(bootstrap_value)
+                self.buffer.set_bootstrap(bootstrap_value)
 
             # check if episode is done and log info
             if episode_done:
-                self.last_return = self.rollout.pop_episode_return()
+                self.last_return = self.buffer.pop_episode_return()
                 self.writer.add_scalar("charts/episodic_return", self.last_return, self.cum_steps)
                 next_obs, _ = self.env.reset()
                 self.next_obs_t = [o.to(device=self.device, dtype=torch.float32) for o in next_obs]
@@ -102,7 +103,7 @@ class MAPPOTrainer:
         for epoch in range(hyperparams.num_epochs):
             stop_training = False
 
-            for obs_mb, actions_mb, logprobs_mb, advantages_mb in self.rollout.get_actor_batches(hyperparams.actor_batch_size):
+            for obs_mb, actions_mb, logprobs_mb, advantages_mb in self.buffer.get_actor_batches(hyperparams.actor_batch_size):
                 if hyperparams.norm_adv:
                     advantages_mb = (advantages_mb - advantages_mb.mean()) / (advantages_mb.std() + hyperparams.norm_eps)
 
@@ -139,7 +140,7 @@ class MAPPOTrainer:
                 clipfracs.append(clipfrac.item())
 
             # critic training
-            for joint_obs_mb, returns_mb in self.rollout.get_critic_batches(hyperparams.critic_batch_size):
+            for joint_obs_mb, returns_mb in self.buffer.get_critic_batches(hyperparams.critic_batch_size):
                 new_value = self.mappo.get_value(joint_obs_mb).squeeze(-1)
                 value_loss = f.mse_loss(new_value, returns_mb)
 
@@ -174,7 +175,7 @@ class MAPPOTrainer:
 
         pbar = tqdm(range(hyperparams.num_cycles), desc="Training", unit="cycle")
         for cycle in pbar:
-            self.rollout.reset()
+            self.buffer.reset()
 
             # -- Experience collection --
             pbar.set_postfix(phase="collecting experience", steps=self.cum_steps, episodic_return=f"{self.last_return:.2f}")
@@ -182,7 +183,11 @@ class MAPPOTrainer:
 
             # -- Bootstrap / calculate GAE --
             pbar.set_postfix(phase="gae", steps=self.cum_steps, episodic_return=f"{self.last_return:.2f}")
-            self.rollout.compute_gae(hyperparams.gamma, hyperparams.gae_lambda)
+            self.buffer.advantages, self.buffer.returns = compute_gae(
+                self.buffer.rewards, self.buffer.values, self.buffer.next_values,
+                self.buffer.terminations, self.buffer.truncations, self.buffer.dones,
+                hyperparams.gamma, hyperparams.gae_lambda,
+            )
 
             # -- Training --
             pbar.set_postfix(phase="training", steps=self.cum_steps, episodic_return=f"{self.last_return:.2f}")
