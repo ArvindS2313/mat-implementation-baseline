@@ -77,7 +77,8 @@ class MAPPOTrainer:
                     boundary_joint_obs_t = self.env.state().to(device=self.device, dtype=torch.float32)
                     boundary_joint_obs_t = self.mappo.build_joint_obs(boundary_joint_obs_t, update=True)
                     bootstrap_value = self.mappo.get_value(boundary_joint_obs_t.unsqueeze(0)).squeeze()
-                self.buffer.set_bootstrap(bootstrap_value)
+                    boundary_obs_t = self.mappo.build_obs(self.next_obs_t, update=True)
+                self.buffer.set_bootstrap(bootstrap_value, boundary_obs_t)
 
             # check if episode is done and log info
             if episode_done:

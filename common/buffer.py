@@ -32,10 +32,6 @@ class RolloutBuffer:
         self.advantages = torch.zeros(shape, device=device)
         self.returns = torch.zeros(shape, device=device)
 
-        # bootstrap value of the observation immediately following a given step, only
-        # populated where truncations is set (or on the rollout's last step)
-        self.next_values = torch.zeros(num_steps, device=device)
-
         self.episode_return = torch.zeros(num_agents, device=device)
         self.step = 0
 
@@ -57,10 +53,6 @@ class RolloutBuffer:
         self.episode_return += rewards
         self.step += 1
 
-    def set_bootstrap(self, value: torch.Tensor):
-        ''' Records the bootstrap value for the step just inserted (see `next_values`) '''
-        self.next_values[self.step - 1] = value
-
     def pop_episode_return(self):
         total = self.episode_return.sum().item()
         self.episode_return.zero_()
@@ -76,7 +68,6 @@ class RolloutBuffer:
         self.values.zero_()
         self.advantages.zero_()
         self.returns.zero_()
-        self.next_values.zero_()
         self.step = 0
 
 class MAPPORolloutBuffer(RolloutBuffer):
@@ -96,6 +87,11 @@ class MAPPORolloutBuffer(RolloutBuffer):
         self.obs = torch.zeros((num_steps, num_agents, obs_dim), device=device)    # actor: per-agent partial obs
         self.joint_obs = torch.zeros((num_steps, full_obs_dim), device=device)     # critic: centralized/global obs
 
+        # bootstrap value + raw per-agent obs of the observation immediately following a
+        # given step, only populated where truncations is set (or on the rollout's last step)
+        self.next_values = torch.zeros(num_steps, device=device)
+        self.next_obs = torch.zeros((num_steps, num_agents, obs_dim), device=device)
+
     def insert(
         self, actions: torch.Tensor, logprobs: torch.Tensor,
         rewards: torch.Tensor, terminations: torch.Tensor,
@@ -106,6 +102,11 @@ class MAPPORolloutBuffer(RolloutBuffer):
         self.obs[self.step] = obs
         self.joint_obs[self.step] = joint_obs
         super().insert(actions, logprobs, rewards, terminations, truncations, values)
+
+    def set_bootstrap(self, value: torch.Tensor, obs: torch.Tensor):
+        ''' Records the bootstrap value + obs for the step just inserted (see `next_values`/`next_obs`) '''
+        self.next_values[self.step - 1] = value
+        self.next_obs[self.step - 1] = obs
 
     def get_actor_batches(self, batch_size: int):
         ''' Yields shuffled minibatches of (obs, actions, logprobs, advantages) flattened over steps x agents '''
@@ -132,6 +133,8 @@ class MAPPORolloutBuffer(RolloutBuffer):
     def reset(self):
         self.obs.zero_()
         self.joint_obs.zero_()
+        self.next_values.zero_()
+        self.next_obs.zero_()
         super().reset()
 
 
@@ -152,6 +155,11 @@ class MATRolloutBuffer(RolloutBuffer):
         # unlike MAPPO, we can directly store obs with unequal obs_dims
         self.obs = [torch.zeros((num_steps, obs_dim), device=device) for obs_dim in obs_dims]
 
+        # bootstrap value + raw per-agent obs of the observation immediately following a
+        # given step, only populated where truncations is set (or on the rollout's last step)
+        self.next_values = torch.zeros(num_steps, device=device)
+        self.next_obs = [torch.zeros((num_steps, obs_dim), device=device) for obs_dim in obs_dims]
+
     def insert(
         self, actions: torch.Tensor, logprobs: torch.Tensor,
         rewards: torch.Tensor, terminations: torch.Tensor,
@@ -169,6 +177,13 @@ class MATRolloutBuffer(RolloutBuffer):
             self.obs[i][self.step] = obs[i][0]
         super().insert(actions, logprobs, rewards, terminations, truncations, values)
 
+    def set_bootstrap(self, value: torch.Tensor, obs: list[torch.Tensor]):
+        ''' Records the bootstrap value + obs for the step just inserted (see `next_values`/`next_obs`) '''
+        assert len(obs) == self.num_agents, f"Expected {self.num_agents} observations, got {len(obs)}"
+        self.next_values[self.step - 1] = value
+        for i in range(self.num_agents):
+            self.next_obs[i][self.step - 1] = obs[i]
+
     def get_batches(self, batch_size: int):
         obs = [o.reshape(-1, o.shape[-1]) for o in self.obs]
         actions = self.actions.reshape(-1, self.actions.shape[-1])
@@ -184,5 +199,8 @@ class MATRolloutBuffer(RolloutBuffer):
 
     def reset(self):
         for obs_i in self.obs:
+            obs_i.zero_()
+        self.next_values.zero_()
+        for obs_i in self.next_obs:
             obs_i.zero_()
         super().reset()
